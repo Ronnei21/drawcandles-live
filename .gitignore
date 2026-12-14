@@ -6,6 +6,8 @@ paypal_config.py
 live_config.txt
 *.png
 !assets/*.png
+!assets/toolbar_icons/
+!assets/toolbar_icons/*.png
 !icone.png
 !logo_drawcandles_live_final.png
 
@@ -13,6 +15,7 @@ live_config.txt
 build/
 dist/
 __pycache__/
+recording_deps/
 *.spec
 
 # --- BACKUPS E VERSÕES ANTIGAS ---
@@ -24,6 +27,7 @@ drawcandleslive_v4.py
 drawcandleslive_v5.py
 drawcandleslive_v6*.py
 drawcandleslive_v7.py
+!drawcandleslive_v7.py
 drawcandleslive_v7chatgpt*.py
 drawcandlesliveoriginal.py
 

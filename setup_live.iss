@@ -1,9 +1,9 @@
 ; ============================================================
-; DrawCandles Live 7.0.1 — Instalador
+; DrawCandles Live 7.1.0 — Instalador
 ; ============================================================
 
 #define MyAppName "DrawCandles Live"
-#define MyAppVersion "7.0.1"
+#define MyAppVersion "7.1.0"
 #define MyAppPublisher "DrawCandles"
 #define MyAppURL "https://drawcandles.com"
 #define MyAppExeName "drawcandleslive.exe"

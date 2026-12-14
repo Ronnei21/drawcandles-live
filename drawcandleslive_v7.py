@@ -8,8 +8,15 @@ from tkinter import ttk, colorchooser, messagebox, filedialog
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 from datetime import datetime, timedelta
+
+_recording_lib_dir = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "recording_deps")
+if os.path.isdir(_recording_lib_dir) and _recording_lib_dir not in sys.path:
+    sys.path.insert(0, _recording_lib_dir)
+
 from supabase_config import SUPABASE_URL, SUPABASE_ANON_KEY
 from supabase import create_client
+from screen_recorder import ScreenRecorder
 import win32api
 import win32con
 import win32gui
@@ -38,6 +45,9 @@ COLLAPSED_CLOCK_MONITOR_RATIO = 0.24
 COLLAPSED_CLOCK_ASPECT = 342 / 2048
 ICONE_COLLAPSE_SIZE = 40
 DEFAULT_LINE_COLOR = "#e8b93e"
+WAVE_COLOR_NEUTRAL = "#9aa0a6"
+WAVE_COLOR_DOWN = "#ff4d4f"
+WAVE_COLOR_UP = "#22c55e"
 
 COR_CANDLE_ALTA = "#1B7A2E"
 COR_CANDLE_BAIXA = "#D32828"
@@ -254,6 +264,14 @@ class HighlightShape:
     painel: object = None    
 
 
+@dataclass
+class WaveShape:
+    points: List[Tuple[float, float]]
+    color: str = "#9aa0a6"
+    espessura: int = 2
+    painel: object = None
+
+
 # ============================================================
 # Templates de candle (pacote fechado — não configurável)
 # ============================================================
@@ -449,6 +467,8 @@ class Panel:
                 self.draw_text(txt)
             for hl in self.app.highlights:
                 self.draw_highlight(hl)
+            for wave in self.app.waves:
+                self.draw_wave(wave)
             if self.app.fib:
                 self.draw_fib(self.app.fib)
             self.draw_selection()
@@ -512,6 +532,9 @@ class Panel:
             self.draw_text(txt)
         for hl in self.app.highlights:
             self.draw_highlight(hl)            
+
+        for wave in self.app.waves:
+            self.draw_wave(wave)
 
         if self.app.fib:
             self.draw_fib(self.app.fib)
@@ -708,6 +731,45 @@ class Panel:
             c.create_rectangle(x0, y0, x1, y1,
                                outline="#3ec6ff", width=1.5,
                                dash=(4, 3))
+
+    def draw_wave(self, wave):
+        if getattr(wave, "painel", None) is not None and \
+                getattr(wave, "painel", None) is not self:
+            return
+        c = self.canvas
+        points = list(wave.points)
+        sel = (self.app.selected and self.app.selected[0] == "wave"
+               and self.app.selected[1] is wave)
+        color = wave.color or "#9aa0a6"
+        width = max(2, int(wave.espessura * self.zoom))
+        screen_points = [self.mundo_para_tela(x, y) for x, y in points]
+        if len(screen_points) >= 2:
+            coords = [v for point in screen_points for v in point]
+            c.create_line(*coords, fill=color,
+                          width=width + (1 if sel else 0),
+                          capstyle="round", joinstyle="round")
+
+        preview = self.app.wave_preview
+        if (self.app.mode == "wave_down"
+                and self.app.wave_drawing is wave
+                and preview is not None and preview[0] is self
+                and len(screen_points) < 6):
+            px, py = self.mundo_para_tela(preview[1], preview[2])
+            last_x, last_y = screen_points[-1]
+            c.create_line(last_x, last_y, px, py, fill=color,
+                          width=width, capstyle="round")
+
+        for index, (sx, sy) in enumerate(screen_points):
+            radius = 9
+            c.create_oval(sx-radius, sy-radius, sx+radius, sy+radius,
+                          fill=color, outline="#f0f3f6", width=1.2)
+            c.create_text(sx, sy, text=chr(ord("A") + index),
+                          fill="#111820", font=("Segoe UI", 8, "bold"))
+            if sel:
+                c.create_oval(sx-radius-3, sy-radius-3,
+                              sx+radius+3, sy+radius+3,
+                              outline="#3ec6ff", width=1.5,
+                              dash=(3, 2))
 
     def draw_text(self, txt):
         # Só desenha se for do painel atual
@@ -921,7 +983,9 @@ class CandleProjector:
                            "segment": "Traço", "eraser": "Borracha",
                            "arrow": "Seta", "circle": "Círculo",
                            "rect": "Quadrado", "text": "Texto",
-                           "highlight": "Highlight"}        
+                           "highlight": "Highlight",
+                           "wave_down": "Ondas de Down"}        
+        self.forma_selecionada = "circle"
         self.panels = []
         self.active_panel: Optional[Panel] = None
 
@@ -933,6 +997,7 @@ class CandleProjector:
         self.rects: List[RectShape] = []
         self.texts: List[TextShape] = []
         self.highlights: List[HighlightShape] = []
+        self.waves: List[WaveShape] = []
         self.lousa_estado = 0  # 0=off, 1=branco, 2=preto
         self.lousa_frame = None
         self.lousa_panel = None
@@ -946,6 +1011,7 @@ class CandleProjector:
             "rects": [],
             "texts": [],
             "highlights": [],
+            "waves": [],
             "fib": None,
             "zoom": 1.0,
             "zoom_y": 1.0,
@@ -978,6 +1044,10 @@ class CandleProjector:
         self.line_start = None
         self.text_drag = None
         self.highlight_drag = None        
+        self.wave_drawing = None
+        self.wave_preview = None
+        self.wave_drag = None
+        self.wave_point_drag = None
 
         self.overlay_active = False
         self._mouse_hook = None
@@ -1040,10 +1110,42 @@ class CandleProjector:
         self.root.bind("<Escape>", self._on_escape)
         self.root.protocol("WM_DELETE_WINDOW", self._fechar_aplicativo)
 
+        recorder_path = os.path.join(
+            os.path.expanduser("~"), ".drawcandles_live_recording.json")
+        try:
+            with open(recorder_path, "r", encoding="utf-8") as arquivo:
+                self.recorder_settings = json.load(arquivo)
+        except Exception:
+            self.recorder_settings = {}
+        self.recorder_settings = {
+            "include_toolbar": bool(self.recorder_settings.get(
+                "include_toolbar", False)),
+            "audio": self.recorder_settings.get("audio", "Sem áudio"),
+            "resolution": self.recorder_settings.get(
+                "resolution", "Monitor original"),
+            "fps": int(self.recorder_settings.get("fps", 30)),
+            "folder": self.recorder_settings.get(
+                "folder", os.path.join(os.path.expanduser("~"),
+                                       "Videos", "DrawCandles Live")),
+        }
+        self._recorder_settings_path = recorder_path
+        self.screen_recorder = ScreenRecorder(self._gravacao_finalizada)
+        self._recording_window_affinity = None
+        self._recording_stopping = False
+        self._recording_started_at = 0.0
+        self._close_after_recording = False
+
 
         self.root.after(150, self.collapse_app)
 
     def _fechar_aplicativo(self):
+        if getattr(self, "screen_recorder", None) and \
+                self.screen_recorder.is_recording:
+            self._close_after_recording = True
+            self._recording_stopping = True
+            self.screen_recorder.stop()
+            self.hint("Finalizando a gravação antes de fechar...")
+            return
         self.overlay_active = False
         self._remover_hooks_globais()
         self.root.destroy()
@@ -1064,7 +1166,12 @@ class CandleProjector:
         # são dataclasses com campos escalares; uma cópia rasa separa os
         # valores editáveis e mantém a referência do painel intacta.
         def copiar_objeto(objeto):
-            return copy.copy(objeto) if objeto is not None else None
+            if objeto is None:
+                return None
+            clone = copy.copy(objeto)
+            if isinstance(clone, WaveShape):
+                clone.points = list(objeto.points)
+            return clone
 
         def copiar_lista(itens):
             return [copiar_objeto(item) for item in itens]
@@ -1083,11 +1190,16 @@ class CandleProjector:
             "rects": copiar_lista(self.rects),
             "texts": copiar_lista(self.texts),
             "highlights": copiar_lista(self.highlights),
+            "waves": copiar_lista(self.waves),
+            "wave_drawing_index": (
+                next((i for i, onda in enumerate(self.waves)
+                      if onda is self.wave_drawing), None)),
             "fib": copiar_objeto(self.fib),
             "lousa_desenho": {
                 **{chave: copiar_lista(self.lousa_desenho.get(chave, []))
                    for chave in ("candles", "lines", "segments", "arrows",
-                                 "circles", "rects", "texts", "highlights")},
+                                 "circles", "rects", "texts", "highlights",
+                                 "waves")},
                 "fib": copiar_objeto(self.lousa_desenho.get("fib")),
                 **{chave: self.lousa_desenho.get(chave, padrao)
                    for chave, padrao in (("zoom", 1.0), ("zoom_y", 1.0),
@@ -1114,6 +1226,13 @@ class CandleProjector:
         self.rects = list(estado["rects"])
         self.texts = list(estado.get("texts", []))
         self.highlights = list(estado.get("highlights", []))
+        self.waves = list(estado.get("waves", []))
+        indice_onda = estado.get("wave_drawing_index")
+        self.wave_drawing = (
+            self.waves[indice_onda]
+            if (self.mode == "wave_down" and indice_onda is not None
+                and indice_onda < len(self.waves)) else None)
+        self.wave_preview = None
         self.fib = estado["fib"]
         if "lousa_desenho" in estado:
             self.lousa_desenho = estado["lousa_desenho"]
@@ -1239,18 +1358,23 @@ class CandleProjector:
     def _toolbar_xy(self, x_ref, y_ref, slot=None):
         """Converte coordenadas da arte para a barra estendida."""
         if slot == "candle_size":
-            x_ref = 318 + 60
+            x_ref = 342
         elif slot == "candle_size_dropdown":
-            x_ref = 428
+            x_ref = 381
         elif slot == "candle_dropdown":
             x_ref = 302
         elif slot == "text":
-            x_ref = 1050 + 120 + 35
+            x_ref = 1251
         elif slot == "text_dropdown":
-            x_ref = 1050 + 120 + 95
+            x_ref = 1280
         else:
             x_ref = self._toolbar_x_extended(x_ref)
         return (x_ref * self._toolbar_w / self._toolbar_ref_w,
+                y_ref * self._toolbar_h / 144)
+
+    def _toolbar_xy_ext(self, x_ext, y_ref):
+        """Converte uma posição já definida na arte estendida."""
+        return (x_ext * self._toolbar_w / self._toolbar_ref_w,
                 y_ref * self._toolbar_h / 144)
 
     def _toolbar_popup_xy(self, x_ref, slot=None):
@@ -1304,7 +1428,10 @@ class CandleProjector:
             caminho = caminho_recurso(
                 os.path.join("assets", "toolbar_icons", f"{nome}.png"))
             imagem = Image.open(caminho).convert("RGBA")
-            imagem = imagem.resize((tamanho, tamanho), Image.LANCZOS)
+            if nome in ("record_play", "record_stop", "record_pause", "wave_down", "fib"):
+                imagem.thumbnail((tamanho, tamanho), Image.LANCZOS)
+            else:
+                imagem = imagem.resize((tamanho, tamanho), Image.LANCZOS)
             foto = ImageTk.PhotoImage(imagem)
             self._toolbar_scaled_photos[chave] = foto
             return foto
@@ -1316,31 +1443,39 @@ class CandleProjector:
             return
         c = self.toolbar
         c.delete("toolbar_extra_icons")
-        x, y = self._toolbar_xy(0, 72, slot="candle_size")
-        foto = self._toolbar_icon("candle_free", 60)
-        if foto:
-            c.create_image(x, y, image=foto, tags="toolbar_extra_icons")
-        # O próprio botão de tamanho também seleciona Candles Livres;
-        # a seta ao lado continua abrindo o seletor de tamanho.
         escala = self._toolbar_w / self._toolbar_ref_w
-        x, y = self._toolbar_xy(0, 72, slot="candle_size_dropdown")
-        c.create_polygon(x-10*escala, y-7*escala,
-                         x+10*escala, y-7*escala,
-                         x, y+7*escala, fill="#c9cdd0",
-                         outline="#7b8288", tags="toolbar_extra_icons")
-        x, y = self._toolbar_xy(0, 72, slot="text")
-        foto = self._toolbar_icon("text", 54)
-        if foto:
-            c.create_image(x, y, image=foto, tags="toolbar_extra_icons")
-        for slot in ("text_dropdown",):
-            x, y = self._toolbar_xy(0, 72, slot=slot)
-            c.create_polygon(x-4, y-2, x+4, y-2, x, y+3,
-                             fill="#c9cdd0", outline="#7b8288",
-                             tags="toolbar_extra_icons")
-        x, y = self._toolbar_xy(477, 72)
-        c.create_polygon(x-4, y-2, x+4, y-2, x, y+3,
-                         fill="#c9cdd0", outline="#7b8288",
-                         tags="toolbar_extra_icons")
+        # Recompõe a faixa central com espaçamento uniforme. As extremidades
+        # permanecem na arte original, e os ícones mantêm seus tamanhos.
+        x1, y1 = self._toolbar_xy_ext(318, 35)
+        x2, y2 = self._toolbar_xy_ext(1290, 109)
+        c.create_rectangle(x1, y1, x2, y2, fill="#14171d", outline="",
+                           tags="toolbar_extra_icons")
+        itens = (
+            (342, "candle_free", 60), (432, "move", 54),
+            (523, "fib", 46), (614, "record_play", 54),
+            (705, "record_pause", 54), (796, "record_settings", 56),
+            (978, "wave_down", 60), (1069, "eraser", 54),
+            (1160, "highlight", 54), (1251, "text", 54),
+        )
+        for posicao, icone, tamanho in itens:
+            x, y = self._toolbar_xy_ext(posicao, 72)
+            foto = self._toolbar_icon(icone, tamanho)
+            if foto:
+                c.create_image(x, y, image=foto,
+                               tags="toolbar_extra_icons")
+
+        # O traço continua desenhado no mesmo estilo; apenas muda de centro.
+        x, y = self._toolbar_xy_ext(887, 72)
+        c.create_line(x-13*escala, y+13*escala,
+                      x+13*escala, y-13*escala,
+                      fill="#d6d9dc", width=max(2, round(3*escala)),
+                      capstyle="round", tags="toolbar_extra_icons")
+        for posicao, largura in ((381, 8), (558, 4), (925, 8), (1280, 4)):
+            x, y = self._toolbar_xy_ext(posicao, 72)
+            c.create_polygon(x-largura*escala, y-5*escala,
+                             x+largura*escala, y-5*escala,
+                             x, y+5*escala, fill="#c9cdd0",
+                             outline="#7b8288", tags="toolbar_extra_icons")
 
     def _atualizar_icone_lousa(self):
         if not hasattr(self, "toolbar") or not self.toolbar.winfo_exists():
@@ -1411,13 +1546,14 @@ class CandleProjector:
         c = self.toolbar
         c.delete("tool_active")
         posicoes = {
-            "candle": (246, "candle"), "move": (370, "move"),
-            "candle_free": (378, "candle_free"),
-            "fib": (448, "fib"),
-            "line": (520, "line"), "segment": (576, None),
-            "arrow": (656, "arrow"), "circle": (739, "circle"),
-            "rect": (822, "rect"), "eraser": (906, "eraser"),
-            "text": (0, "text"), "highlight": (1024, "highlight"),
+            "candle": (246, "candle"), "move": (312, "move"),
+            "candle_free": (342, "candle_free"),
+            "fib": (403, "fib"),
+            "line": (767, None), "segment": (767, None),
+            "arrow": (767, None), "circle": (767, None),
+            "rect": (767, None), "wave_down": (858, "wave_down"),
+            "eraser": (949, "eraser"),
+            "text": (0, "text"), "highlight": (1040, "highlight"),
         }
         if self.mode not in posicoes:
             self._atualizar_label_modo()
@@ -1425,10 +1561,17 @@ class CandleProjector:
         x_ref, nome_icone = posicoes[self.mode]
         slot = ("text" if self.mode == "text" else
                 "candle_size" if self.mode == "candle_free" else None)
-        x, y = self._toolbar_xy(x_ref, 72, slot=slot)
+        if self.mode == "move":
+            x, y = self._toolbar_xy_ext(432, 72)
+        else:
+            x, y = self._toolbar_xy(x_ref, 72, slot=slot)
         escala = self._toolbar_w / self._toolbar_ref_w
-        # O realce encadeado centraliza no ícone fixo e termina antes da seta.
-        meia_largura = 38
+        # O realce encadeado centraliza no ícone fixo. O botão combinado
+        # deixa a seta de opções fora do destaque.
+        meia_largura = (30 if self.mode == "candle_free" else
+                        21 if self.mode in
+                        ("line", "segment", "arrow", "circle", "rect")
+                        else 30 if self.mode == "wave_down" else 38)
         self._toolbar_round_rect(
             x - meia_largura*escala, 35*escala,
             x + meia_largura*escala, 110*escala,
@@ -1437,7 +1580,8 @@ class CandleProjector:
             outline="#c8aa62",
             width=max(1, round(1.4*escala)), tags="tool_active")
         if nome_icone:
-            tamanho_icone = 60 if self.mode == "candle_free" else 54
+            tamanho_icone = (60 if self.mode == "candle_free" else
+                             46 if self.mode == "fib" else 54)
             foto = self._toolbar_icon(nome_icone, tamanho_icone)
             if foto:
                 c.create_image(x, y, image=foto, tags="tool_active")
@@ -1500,34 +1644,36 @@ class CandleProjector:
         self._toolbar_regions = [
             (126, 215, self.collapse_app),
             (218, 284, lambda: self.set_mode("candle")),
-            (348, 410, lambda: self.set_mode("move")),
-            (412, 462, lambda: self.set_mode("fib")),
-            (462, 482, self._abrir_dropdown_fibonacci),
-            (484, 548, lambda: self.set_mode("line")),
-            (548, 615, lambda: self.set_mode("segment")),
-            (615, 694, lambda: self.set_mode("arrow")),
-            (696, 777, lambda: self.set_mode("circle")),
-            (778, 859, lambda: self.set_mode("rect")),
-            (860, 958, lambda: self.set_mode("eraser")),
-            (958, 1050, lambda: self.set_mode("highlight")),
-            (1052, 1138, self.undo),
-            (1145, 1237, self.set_mode_clear),
-            (1245, 1340, self._abrir_paleta_cores),
-            (1342, 1426, self._abrir_paleta_espessura),
-            (1428, 1508, self.take_screenshot),
-            (1508, 1591, self.take_screenshot_app),
-            (1592, 1677, self.toggle_overlay),
-            (1680, 1745, self.ciclar_lousa),
-            (1938, 2048, self._fechar_aplicativo),
+            (402, 462, lambda: self.set_mode("move")),
+            (497, 539, lambda: self.set_mode("fib")),
+            (539, 568, self._abrir_dropdown_fibonacci),
+            (584, 644, self._toggle_screen_recording),
+            (675, 735, self._toggle_recording_pause),
+            (766, 826, self._abrir_configuracoes_gravacao),
+            (857, 917, lambda: self.set_mode("segment")),
+            (917, 939, self._abrir_dropdown_forma),
+            (948, 1008, lambda: self.set_mode("wave_down")),
+            (1037, 1101, lambda: self.set_mode("eraser")),
+            (1130, 1190, lambda: self.set_mode("highlight")),
+            (1292, 1378, self.undo),
+            (1385, 1477, self.set_mode_clear),
+            (1485, 1580, self._abrir_paleta_cores),
+            (1582, 1666, self._abrir_paleta_espessura),
+            (1668, 1748, self.take_screenshot),
+            (1748, 1831, self.take_screenshot_app),
+            (1832, 1917, self.toggle_overlay),
+            (1920, 1985, self.ciclar_lousa),
+            (2178, 2288, self._fechar_aplicativo),
         ]
         self.tool_buttons = {m: p for m, p in {
-            "candle": (246, "candle"), "move": (370, "move"),
-            "candle_free": (378, "candle_free"),
-            "fib": (448, "fib"),
-            "line": (520, "line"), "segment": (576, "line"),
-            "arrow": (656, "arrow"), "circle": (739, "circle"),
-            "rect": (822, "rect"), "eraser": (906, "eraser"),
-            "text": (0, "text"), "highlight": (1024, "highlight"),
+            "candle": (246, "candle"), "move": (312, "move"),
+            "candle_free": (342, "candle_free"),
+            "fib": (403, "fib"),
+            "line": (767, "line"), "segment": (767, "line"),
+            "arrow": (767, "line"), "circle": (767, "line"),
+            "rect": (767, "line"), "wave_down": (858, "wave_down"),
+            "eraser": (949, "eraser"),
+            "text": (0, "text"), "highlight": (1040, "highlight"),
         }.items()}
         bar.bind("<ButtonPress-1>", self._toolbar_press)
         bar.bind("<B1-Motion>", self._toolbar_motion)
@@ -1541,33 +1687,27 @@ class CandleProjector:
     def _toolbar_press(self, event):
         x_ext = event.x * self._toolbar_ref_w / self._toolbar_w
         y_ref = event.y * 144 / self._toolbar_h
-        if 25 <= y_ref <= 120 and 418 <= x_ext < 438:
+        if 25 <= y_ref <= 120 and 370 <= x_ext < 392:
             self._abrir_paleta_tamanho_candle()
             return
         if 25 <= y_ref <= 120 and 292 <= x_ext < 318:
             self._abrir_dropdown_candle()
             return
-        if 25 <= y_ref <= 120 and 340 <= x_ext < 410:
+        if 25 <= y_ref <= 120 and 318 <= x_ext < 366:
             self.set_mode("candle_free")
             return
-        if 25 <= y_ref <= 120 and 1240 <= x_ext < 1290:
+        if 25 <= y_ref <= 120 and 1272 <= x_ext < 1290:
             self._abrir_dropdown_fonte_texto()
             return
-        if 25 <= y_ref <= 120 and 1170 <= x_ext < 1240:
+        if 25 <= y_ref <= 120 and 1220 <= x_ext < 1272:
             self.set_mode("text")
             return
-        if x_ext >= 1290:
-            x_ref = x_ext - 240
-        elif x_ext >= 438:
-            x_ref = x_ext - 120
-        else:
-            x_ref = x_ext
-        if 25 <= y_ref <= 120 and 25 <= x_ref <= 120:
+        if 25 <= y_ref <= 120 and 25 <= x_ext <= 120:
             self._toolbar_dragging = True
             self._barra_arrastar_iniciar(event)
             return
         for x1, x2, acao in self._toolbar_regions:
-            if x1 <= x_ref < x2 and 25 <= y_ref <= 120:
+            if x1 <= x_ext < x2 and 25 <= y_ref <= 120:
                 acao()
                 return
 
@@ -1586,24 +1726,225 @@ class CandleProjector:
         if 25 <= y_ref <= 120 and 292 <= x_ext < 318:
             self.toolbar.config(cursor="hand2")
             return
-        if 25 <= y_ref <= 120 and 318 <= x_ext < 438:
+        if 25 <= y_ref <= 120 and 318 <= x_ext < 392:
             self.toolbar.config(cursor="hand2")
             return
-        if 25 <= y_ref <= 120 and 1170 <= x_ext < 1290:
+        if 25 <= y_ref <= 120 and 1220 <= x_ext < 1290:
             self.toolbar.config(cursor="hand2")
             return
-        if x_ext >= 1290:
-            x_ref = x_ext - 240
-        elif x_ext >= 438:
-            x_ref = x_ext - 120
-        else:
-            x_ref = x_ext
-        if 25 <= y_ref <= 120 and 25 <= x_ref <= 120:
+        if 25 <= y_ref <= 120 and 25 <= x_ext <= 120:
             self.toolbar.config(cursor="fleur")
-        elif any(x1 <= x_ref < x2 for x1, x2, _ in self._toolbar_regions):
+        elif any(x1 <= x_ext < x2 for x1, x2, _ in self._toolbar_regions):
             self.toolbar.config(cursor="hand2")
         else:
             self.toolbar.config(cursor="arrow")
+
+    def _salvar_configuracoes_gravacao(self):
+        try:
+            with open(self._recorder_settings_path, "w", encoding="utf-8") as arquivo:
+                json.dump(self.recorder_settings, arquivo,
+                          ensure_ascii=False, indent=2)
+        except OSError as exc:
+            self.hint(f"Não foi possível salvar as opções de gravação: {exc}")
+
+    def _definir_exclusao_toolbar_captura(self, incluir_toolbar):
+        """Pede ao Windows para incluir ou excluir a toolbar da captura."""
+        try:
+            import ctypes
+            hwnd = int(str(self.root.wm_frame()), 0)
+            afinidade = 0 if incluir_toolbar else 0x11  # WDA_EXCLUDEFROMCAPTURE
+            sucesso = ctypes.windll.user32.SetWindowDisplayAffinity(
+                hwnd, afinidade)
+            return bool(sucesso) or bool(incluir_toolbar)
+        except Exception:
+            return bool(incluir_toolbar)
+
+    def _toggle_screen_recording(self):
+        recorder = self.screen_recorder
+        if recorder.is_recording:
+            if time.monotonic() - self._recording_started_at < 0.75:
+                self.hint("Gravação iniciada; aguarde um instante antes de parar.")
+                return
+            if not self._recording_stopping:
+                self._recording_stopping = True
+                recorder.stop()
+                self.hint("Finalizando a gravação...")
+                self._atualizar_status_gravacao()
+            return
+
+        incluir_toolbar = self.recorder_settings["include_toolbar"]
+        if not self._definir_exclusao_toolbar_captura(incluir_toolbar):
+            messagebox.showerror(
+                "Gravação de tela",
+                "O Windows não conseguiu aplicar essa opção para a toolbar. "
+                "Abra Configurações de gravação e escolha incluir a toolbar.",
+                parent=self.root)
+            return
+        monitor = self._monitor_rect_for_toolbar()
+        ok, resultado = recorder.start(
+            monitor,
+            self.recorder_settings["folder"],
+            fps=self.recorder_settings["fps"],
+            resolution=self.recorder_settings["resolution"],
+            audio_mode=self.recorder_settings["audio"])
+        if not ok:
+            self._definir_exclusao_toolbar_captura(True)
+            messagebox.showerror("Gravação de tela", resultado,
+                                 parent=self.root)
+            return
+        self._recording_stopping = False
+        self._recording_started_at = time.monotonic()
+        self.hint(f"Gravando: {os.path.basename(resultado)}")
+        self._atualizar_status_gravacao()
+
+    def _toggle_recording_pause(self):
+        if not self.screen_recorder.is_recording or self._recording_stopping:
+            self.hint("Inicie uma gravação para poder pausá-la.")
+            return
+        pausado = self.screen_recorder.toggle_pause()
+        self.hint("Gravação pausada." if pausado else "Gravação retomada.")
+        self._atualizar_status_gravacao()
+
+    def _atualizar_status_gravacao(self):
+        if not hasattr(self, "toolbar") or not self.toolbar.winfo_exists():
+            return
+        self.toolbar.delete("record_state")
+        self.toolbar.delete("record_toggle_state")
+        if not self.screen_recorder.is_recording:
+            return
+        x1, y1 = self._toolbar_xy_ext(584, 39)
+        x2, y2 = self._toolbar_xy_ext(644, 105)
+        self.toolbar.create_rectangle(
+            x1, y1, x2, y2, fill="#14171d", outline="",
+            tags="record_toggle_state")
+        x, y = self._toolbar_xy_ext(614, 72)
+        foto = self._toolbar_icon("record_stop", 54)
+        if foto:
+            self.toolbar.create_image(
+                x, y, image=foto, tags="record_toggle_state")
+
+    def _gravacao_finalizada(self, caminho, erro):
+        def atualizar_interface():
+            self._definir_exclusao_toolbar_captura(True)
+            self._recording_stopping = False
+            self._atualizar_status_gravacao()
+            if self._close_after_recording:
+                self._close_after_recording = False
+                self.overlay_active = False
+                self._remover_hooks_globais()
+                self.root.destroy()
+                return
+            if erro:
+                if caminho and os.path.exists(caminho):
+                    detalhe = (f"{erro}\n\nO vídeo foi salvo em:\n{caminho}\n\n"
+                               "Confira se o áudio escolhido foi incluído.")
+                else:
+                    detalhe = erro
+                messagebox.showwarning(
+                    "Gravação finalizada",
+                    detalhe,
+                    parent=self.root)
+            else:
+                self.hint(f"Vídeo salvo em: {caminho}")
+        try:
+            self.root.after(0, atualizar_interface)
+        except tk.TclError:
+            pass
+
+    def _abrir_configuracoes_gravacao(self):
+        if self.screen_recorder.is_recording:
+            self.hint("Pare a gravação antes de alterar as opções.")
+            return
+
+        pop = tk.Toplevel(self.root)
+        self._ui_popup_windows.append(pop)
+        pop.title("Configurações de gravação")
+        pop.resizable(False, False)
+        pop.attributes("-topmost", True)
+        pop.configure(bg="#111820")
+        try:
+            x, y = self._toolbar_popup_xy(676)
+            pop.geometry(f"+{x}+{y}")
+        except Exception:
+            pop.geometry("+600+120")
+
+        frame = tk.Frame(pop, bg="#111820", padx=14, pady=12)
+        frame.pack(fill="both", expand=True)
+        fg = "#e7edf4"
+        include_var = tk.BooleanVar(
+            pop, value=self.recorder_settings["include_toolbar"])
+        tk.Checkbutton(
+            frame, text="Incluir a toolbar no vídeo", variable=include_var,
+            bg="#111820", fg=fg, activebackground="#111820",
+            activeforeground=fg, selectcolor="#20272f",
+            anchor="w").grid(row=0, column=0, columnspan=2,
+                              sticky="ew", pady=(0, 8))
+
+        audio_var = tk.StringVar(pop, value=self.recorder_settings["audio"])
+        resolution_var = tk.StringVar(
+            pop, value=self.recorder_settings["resolution"])
+        fps_var = tk.StringVar(pop, value=str(self.recorder_settings["fps"]))
+        folder_var = tk.StringVar(pop, value=self.recorder_settings["folder"])
+        options = (
+            ("Áudio", audio_var,
+             ("Sem áudio", "Som do computador", "Microfone",
+              "Computador + microfone")),
+            ("Qualidade", resolution_var,
+             ("Monitor original", "720p", "1080p", "1440p")),
+            ("Quadros por segundo", fps_var, ("30", "60")),
+        )
+        for row, (label, variable, values) in enumerate(options, start=1):
+            tk.Label(frame, text=label, bg="#111820", fg=fg,
+                     anchor="w").grid(row=row, column=0,
+                                      sticky="w", padx=(0, 14), pady=4)
+            ttk.Combobox(frame, textvariable=variable, values=values,
+                         state="readonly", width=28).grid(
+                             row=row, column=1, sticky="ew", pady=4)
+
+        folder_row = len(options) + 1
+        tk.Label(frame, text="Salvar em", bg="#111820", fg=fg,
+                 anchor="w").grid(row=folder_row, column=0,
+                                  sticky="w", padx=(0, 14), pady=4)
+        folder_line = tk.Frame(frame, bg="#111820")
+        folder_line.grid(row=folder_row, column=1, sticky="ew", pady=4)
+        tk.Entry(folder_line, textvariable=folder_var, width=23,
+                 bg="#20272f", fg=fg, insertbackground=fg,
+                 relief="flat").pack(side="left", fill="x", expand=True)
+
+        def escolher_pasta():
+            pasta = filedialog.askdirectory(
+                parent=pop, initialdir=folder_var.get() or os.path.expanduser("~"))
+            if pasta:
+                folder_var.set(pasta)
+
+        tk.Button(folder_line, text="…", command=escolher_pasta,
+                  bg="#34485c", fg=fg, relief="flat", width=3).pack(
+                      side="left", padx=(5, 0))
+
+        def salvar_e_fechar():
+            self.recorder_settings.update({
+                "include_toolbar": bool(include_var.get()),
+                "audio": audio_var.get(),
+                "resolution": resolution_var.get(),
+                "fps": int(fps_var.get()),
+                "folder": folder_var.get().strip() or os.path.join(
+                    os.path.expanduser("~"), "Videos", "DrawCandles Live"),
+            })
+            self._salvar_configuracoes_gravacao()
+            pop.destroy()
+
+        buttons = tk.Frame(frame, bg="#111820")
+        buttons.grid(row=folder_row+1, column=0, columnspan=2,
+                     sticky="e", pady=(12, 0))
+        tk.Button(buttons, text="Cancelar", command=pop.destroy,
+                  bg="#20272f", fg=fg, relief="flat").pack(
+                      side="right", padx=(6, 0))
+        tk.Button(buttons, text="Salvar", command=salvar_e_fechar,
+                  bg="#8d7137", fg="#ffffff", relief="flat").pack(
+                      side="right")
+
+        pop.bind("<Escape>", lambda _e: pop.destroy())
+        pop.focus_force()
 
     # ============================================================
     # Menus
@@ -1616,7 +1957,7 @@ class CandleProjector:
         pop.attributes("-topmost", True)
         pop.configure(bg="#0b0e11")
         try:
-            x, y = self._toolbar_popup_xy(477)
+            x, y = self._toolbar_popup_xy(438)
             pop.geometry(f"+{x}+{y}")
         except Exception:
             pop.geometry("+300+100")
@@ -1740,6 +2081,44 @@ class CandleProjector:
 
         pop.bind("<FocusOut>", lambda e: pop.destroy())
         pop.focus_set()
+
+    def _abrir_dropdown_forma(self):
+        """Escolhe uma das ferramentas agrupadas no botão Traço."""
+        pop = tk.Toplevel(self.root)
+        self._ui_popup_windows.append(pop)
+        pop.overrideredirect(True)
+        pop.attributes("-topmost", True)
+        pop.configure(bg="#0b0e11")
+        try:
+            x, y = self._toolbar_popup_xy(805)
+            pop.geometry(f"+{x}+{y}")
+        except Exception:
+            pop.geometry("+600+100")
+
+        frame = tk.Frame(pop, bg="#0b0e11", highlightthickness=1,
+                         highlightbackground="#3d6082")
+        frame.pack(padx=1, pady=1)
+        for mode, label in (("line", "╱  Linha"),
+                            ("arrow", "↗  Seta"),
+                            ("circle", "○  Círculo"),
+                            ("rect", "□  Quadrado")):
+            btn = tk.Button(
+                frame, text=label, anchor="w", width=15,
+                bg="#20272f", fg="#e7edf4",
+                activebackground="#34485c", activeforeground="#ffffff",
+                relief="flat", bd=0, cursor="hand2",
+                command=lambda m=mode, p=pop: self._escolher_forma(m, p))
+            btn.pack(fill="x", padx=3, pady=2)
+        pop.bind("<FocusOut>", lambda e: pop.destroy())
+        pop.focus_set()
+
+    def _escolher_forma(self, mode, popup):
+        self.forma_selecionada = mode
+        try:
+            popup.destroy()
+        except tk.TclError:
+            pass
+        self.set_mode(mode)
     
     def _abrir_paleta_cores(self):
         pop = tk.Toplevel(self.root)
@@ -2013,7 +2392,9 @@ class CandleProjector:
             c.bind("<ButtonPress-1>", lambda e, p=p: self.press(e, p))
             c.bind("<B1-Motion>", lambda e, p=p: self.motion(e, p))
             c.bind("<ButtonRelease-1>", lambda e, p=p: self.release(e, p))
-            c.bind("<Motion>", lambda e, p=p: self.hover(e, p))
+            c.bind("<Motion>", lambda e, p=p: (
+                self.hover(e, p),
+                self.motion(e, p) if self.mode == "wave_down" else None))
             c.bind("<ButtonPress-3>",
                    lambda e, p=p: self.release_mode_atalho(p))
             self._restaurar_desenho_lousa()
@@ -2035,6 +2416,7 @@ class CandleProjector:
             "rects": list(self.rects),
             "texts": list(self.texts),
             "highlights": list(self.highlights),
+            "waves": list(self.waves),
             "fib": self.fib,
         }
 
@@ -2053,6 +2435,7 @@ class CandleProjector:
         self.rects = list(dados["rects"])
         self.texts = list(dados["texts"])
         self.highlights = list(dados["highlights"])
+        self.waves = list(dados.get("waves", []))
         self.fib = dados["fib"]
         self.lousa_workspace_backup = None
 
@@ -2068,6 +2451,7 @@ class CandleProjector:
             "rects": list(self.rects),
             "texts": list(self.texts),
             "highlights": list(self.highlights),
+            "waves": list(self.waves),
             "fib": self.fib,
             "zoom": 1.0,
             "zoom_y": 1.0,
@@ -2097,6 +2481,7 @@ class CandleProjector:
         self.rects = list(d["rects"])
         self.texts = list(d["texts"])
         self.highlights = list(d["highlights"])
+        self.waves = list(d.get("waves", []))
         self.fib = d["fib"]    
 
         # Ao sair da lousa a janela/painel é destruída. Na próxima entrada,
@@ -2104,7 +2489,7 @@ class CandleProjector:
         if self.lousa_panel is not None:
             objetos = list(self.lousa_panel.candles)
             for nome in ("lines", "segments", "arrows", "circles", "rects",
-                         "texts", "highlights"):
+                         "texts", "highlights", "waves"):
                 objetos.extend(getattr(self, nome))
             if self.fib is not None:
                 objetos.append(self.fib)
@@ -2121,6 +2506,11 @@ class CandleProjector:
         self.rects = []
         self.texts = []
         self.highlights = []
+        self.waves = []
+        self.wave_drawing = None
+        self.wave_preview = None
+        self.wave_drag = None
+        self.wave_point_drag = None
         self.fib = None
         for p in self.panels:
             p.candles = []
@@ -2720,10 +3110,13 @@ class CandleProjector:
                                         self._overlay_mouse_panel = panel
                                         self._enfileirar_evento_overlay("down", x, y)
                                         return 1
-                        elif msg == WM_MOUSEMOVE and self._overlay_mouse_captured:
-                            # Deixa WM_MOUSEMOVE seguir ao Windows para manter
-                            # o cursor físico em movimento; o down/up continuam
-                            # bloqueados e o desenho usa as coordenadas do hook.
+                        elif msg == WM_MOUSEMOVE and (
+                                self._overlay_mouse_captured or
+                                (self.mode == "wave_down" and
+                                 self.wave_drawing is not None)):
+                            # Ondas precisam da posição do cursor entre cliques,
+                            # sem exigir que o botão esquerdo fique pressionado.
+                            # Nos outros desenhos, atualiza apenas durante arrasto.
                             self._enfileirar_evento_overlay("motion", x, y)
                         elif msg == WM_LBUTTONUP and self._overlay_mouse_captured:
                             self._overlay_mouse_captured = False
@@ -3148,7 +3541,7 @@ class CandleProjector:
         if not self.overlay_active:
             return
         if self.mode in ("candle", "candle_free", "fib", "line", "segment", "arrow",
-                         "circle", "rect", "eraser"):
+                         "circle", "rect", "eraser", "wave_down"):
             self._set_clickthrough(False)
             if self.overlay_panel:
                 self.overlay_panel.redraw()
@@ -3244,7 +3637,9 @@ class CandleProjector:
         c.bind("<ButtonPress-1>", lambda e, p=p: self.press(e, p))
         c.bind("<B1-Motion>", lambda e, p=p: self.motion(e, p))
         c.bind("<ButtonRelease-1>", lambda e, p=p: self.release(e, p))
-        c.bind("<Motion>", lambda e, p=p: self.hover(e, p))
+        c.bind("<Motion>", lambda e, p=p: (
+            self.hover(e, p),
+            self.motion(e, p) if self.mode == "wave_down" else None))
         c.bind("<ButtonPress-3>",
                lambda e, p=p: self.release_mode_atalho(p))
 
@@ -3290,10 +3685,16 @@ class CandleProjector:
             self.rects.clear()
             self.texts.clear()
             self.highlights.clear()
+            self.waves.clear()
+            self.wave_drawing = None
+            self.wave_preview = None
+            self.wave_drag = None
+            self.wave_point_drag = None
             # Apaga também o rascunho guardado quando a lousa está fechada.
             self.lousa_desenho = {
                 "candles": [], "lines": [], "segments": [], "arrows": [],
                 "circles": [], "rects": [], "texts": [], "highlights": [],
+                "waves": [],
                 "fib": None, "zoom": 1.0, "zoom_y": 1.0,
                 "offset_x": 0.0, "offset_y": 0.0,
             }
@@ -3301,6 +3702,11 @@ class CandleProjector:
             self.redraw_all()
             return
 
+        if mode != "wave_down":
+            self.wave_drawing = None
+            self.wave_preview = None
+        if mode in ("circle", "rect"):
+            self.forma_selecionada = mode
         self.mode = mode
         self._atualizar_label_modo(f"Modo: {self.mode_names[mode]}")
         self._atualizar_destaque()
@@ -3402,6 +3808,10 @@ class CandleProjector:
         self.line_start = None
         self.seg_start = None
         self.shape_start = None
+        self.wave_drag = None
+        self.wave_point_drag = None
+        self.wave_drawing = None
+        self.wave_preview = None
         self.is_erasing = False
 
         if self._provisional_candle is not None:
@@ -3469,6 +3879,25 @@ class CandleProjector:
                 self.highlights.remove(hl)
                 erased = True                
 
+        tolerancia_onda = 12 / max(0.1, min(p.zoom, p.zoom_y))
+        for onda in list(self.waves):
+            if getattr(onda, "painel", None) not in (None, p):
+                continue
+            acertou = any(
+                math.hypot(mx - px, my - py) <= tolerancia_onda
+                for px, py in onda.points)
+            if not acertou:
+                acertou = any(
+                    self._dist_point_segment(mx, my, *a, *b)
+                    <= tolerancia_onda
+                    for a, b in zip(onda.points, onda.points[1:]))
+            if acertou:
+                self.waves.remove(onda)
+                if self.wave_drawing is onda:
+                    self.wave_drawing = None
+                    self.wave_preview = None
+                erased = True
+
         for line in list(self.lines):
             if abs(my - line.y) <= 8:
                 self.lines.remove(line)
@@ -3525,6 +3954,12 @@ class CandleProjector:
         elif sel[0] == "highlight":
             if sel[1] in self.highlights:
                 self.highlights.remove(sel[1])                
+        elif sel[0] == "wave":
+            if sel[1] in self.waves:
+                self.waves.remove(sel[1])
+            if self.wave_drawing is sel[1]:
+                self.wave_drawing = None
+                self.wave_preview = None
         self.selected = None
         self.redraw_all()
 
@@ -3596,6 +4031,19 @@ class CandleProjector:
                     and txt.y <= my <= txt.y + altura_aprox):
                 return ("text", txt)                
 
+        for onda in reversed(self.waves):
+            if getattr(onda, "painel", None) not in (None, p):
+                continue
+            pontos_tela = [p.mundo_para_tela(px, py)
+                           for px, py in onda.points]
+            for indice in range(len(pontos_tela) - 1, -1, -1):
+                px, py = pontos_tela[indice]
+                if math.hypot(x - px, y - py) <= 13:
+                    return ("wave_point", onda, indice)
+            for a, b in zip(pontos_tela, pontos_tela[1:]):
+                if self._dist_point_segment(x, y, *a, *b) <= 7:
+                    return ("wave", onda)
+
         if self.panel_role(p) in ("free", "source"):
             candle = self.near_candle(p, mx, my)
             if candle:
@@ -3626,6 +4074,37 @@ class CandleProjector:
             self.selected = ("highlight", hit[1])            
         elif kind == "text":
             self.selected = ("text", hit[1])            
+        elif kind == "wave":
+            self.selected = ("wave", hit[1])
+        elif kind == "wave_point":
+            self.selected = ("wave", hit[1])
+
+    def _adicionar_ponto_onda(self, painel, mx, my):
+        onda = self.wave_drawing
+        if (onda is None or onda.painel is not painel
+                or len(onda.points) >= 6):
+            self._snapshot()
+            onda = WaveShape(
+                points=[(mx, my)], color=WAVE_COLOR_NEUTRAL,
+                espessura=max(1, self.espessura), painel=painel)
+            self.waves.append(onda)
+            self.wave_drawing = onda
+        else:
+            self._snapshot()
+            onda.points.append((mx, my))
+            if len(onda.points) == 2:
+                primeiro_y = onda.points[0][1]
+                if my > primeiro_y:
+                    onda.color = WAVE_COLOR_DOWN
+                elif my < primeiro_y:
+                    onda.color = WAVE_COLOR_UP
+            if len(onda.points) >= 6:
+                self.wave_drawing = None
+
+        self.selected = ("wave", onda)
+        self.wave_preview = ((painel, mx, my)
+                             if self.wave_drawing is not None else None)
+        self.redraw_all()
 
     def press(self, e, p):
         self.active_panel = p
@@ -3649,6 +4128,20 @@ class CandleProjector:
                 self.highlight_drag = (hl,
                                        mx - hl.x0, my - hl.y0,
                                        mx - hl.x1, my - hl.y1)
+                self.redraw_all()
+                return
+            if kind == "wave_point":
+                onda, indice = hit[1], hit[2]
+                self._snapshot()
+                ponto_x, ponto_y = onda.points[indice]
+                self.wave_point_drag = (
+                    onda, indice, ponto_x - mx, ponto_y - my)
+                self.redraw_all()
+                return
+            if kind == "wave":
+                onda = hit[1]
+                self._snapshot()
+                self.wave_drag = (onda, mx, my, list(onda.points))
                 self.redraw_all()
                 return
             if kind in ("fib_tl", "fib_tr", "fib_bl", "fib_br"):
@@ -3681,6 +4174,10 @@ class CandleProjector:
             self._snapshot()
             self.is_erasing = True
             self.erase_at(p, e.x, e.y)
+            return
+
+        if self.mode == "wave_down":
+            self._adicionar_ponto_onda(p, mx, my)
             return
 
         if self.mode in ("candle", "candle_free"):
@@ -3801,6 +4298,12 @@ class CandleProjector:
 
         mx, my = p.tela_para_mundo(e.x, e.y)
 
+        if (self.mode == "wave_down" and self.wave_drawing is not None
+                and self.wave_drawing.painel is p):
+            self.wave_preview = (p, mx, my)
+            self.redraw_all()
+            return
+
         if self.drag and self.drag.get("stage") == "body":
             c = self.drag["candle"]
             c.close_y = my
@@ -3917,6 +4420,21 @@ class CandleProjector:
             self.redraw_all()
             return            
 
+        if self.wave_point_drag:
+            onda, indice, offset_x, offset_y = self.wave_point_drag
+            pontos = list(onda.points)
+            pontos[indice] = (mx + offset_x, my + offset_y)
+            onda.points = pontos
+            self.redraw_all()
+            return
+
+        if self.wave_drag:
+            onda, start_x, start_y, original = self.wave_drag
+            dx, dy = mx - start_x, my - start_y
+            onda.points = [(x + dx, y + dy) for x, y in original]
+            self.redraw_all()
+            return
+
         if self.wick_drag:
             p, c, which = self.wick_drag
             if which == "high":
@@ -4022,6 +4540,8 @@ class CandleProjector:
         self.seg_drag = None
         self.text_drag = None
         self.highlight_drag = None        
+        self.wave_drag = None
+        self.wave_point_drag = None
 
     def near_candle(self, p, mx, my):
         for c in reversed(p.candles):
